@@ -12,6 +12,14 @@
 static void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
+static void require_invalid_argument(const std::function<void()>& operation, const std::string& message) {
+    try {
+        operation();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
 static std::filesystem::path test_dir(const std::string& name) {
     const auto path = std::filesystem::temp_directory_path() / ("bnn-nanolm-" + name);
     std::filesystem::remove_all(path);
@@ -63,17 +71,34 @@ static void test_attention_head_cache_and_gradient() {
 static void test_next_token_full_window_reference() {
     Config cfg; cfg.vocab_size=7; cfg.block_size=4; cfg.n_embd=4; cfg.n_head=2; cfg.n_layer=1;
     ModelWeights weights; weights.init(cfg);
-    const std::vector<int> tokens{0,1,2,3,4};
-    ForwardCache cache; const float loss=forward(cfg,weights,tokens,cache,true);
+    const std::vector<int> tokens{0,1,2,3,6};
+    ForwardCache cache; const float loss=forward(weights,tokens,cache,true);
     float reference=0.0f;
     for(int t=0;t<cfg.block_size;++t)
         reference-=std::log(cache.probs[static_cast<std::size_t>(t*cfg.vocab_size+tokens[static_cast<std::size_t>(t+1)])]+1.0e-9f);
     reference/=static_cast<float>(cfg.block_size);
     require(std::isfinite(loss)&&std::fabs(loss-reference)<1.0e-6f,"loss must include all T targets");
-    backward(cfg,weights,tokens,cache);
+    backward(weights,tokens,cache);
     float norm2=0.0f; const std::size_t offset=static_cast<std::size_t>((cfg.block_size-1)*cfg.n_embd);
     for(int e=0;e<cfg.n_embd;++e){const float g=weights.dwpe[offset+static_cast<std::size_t>(e)];norm2+=g*g;}
     require(norm2>1.0e-14f,"final positional embedding row must receive training gradient");
+    std::vector<int> context(tokens.begin(), tokens.end() - 1);
+    ForwardCache inference;
+    forward(weights, context, inference, false);
+    require_invalid_argument([&] { forward(weights, context, inference, true); },
+                             "training requires the final target");
+    for (int invalid_id : {-1, cfg.vocab_size}) {
+        auto bad_context = context;
+        bad_context.back() = invalid_id;
+        require_invalid_argument([&] { forward(weights, bad_context, inference, false); },
+                                 "reject out-of-range IDs in the inference context");
+        auto bad_target = tokens;
+        bad_target.back() = invalid_id;
+        require_invalid_argument([&] { forward(weights, bad_target, cache, true); },
+                                 "reject an out-of-range final target before computing loss");
+        require_invalid_argument([&] { backward(weights, bad_target, cache); },
+                                 "reject an out-of-range final target before computing gradients");
+    }
     std::cout<<"T loss terms and final-position gradient OK\n";
 }
 static void test_parameter_count_matches_allocations() {
@@ -117,9 +142,24 @@ static void test_isolated_deterministic_replay() {
     require(save_weights(original,model.string()),"checkpoint save should succeed");
     ModelWeights loaded;require(load_weights(loaded,model.string()),"checkpoint load should succeed");
     Tokenizer tok;tok.build("abcde");
-    const std::string first=generate(cfg,loaded,tok,"abc",8,0.0f),second=generate(cfg,loaded,tok,"abc",8,0.0f);
+    const std::string first=generate(loaded,tok,"abc",8,0.0f),second=generate(loaded,tok,"abc",8,0.0f);
     require(first==second,"greedy generation must replay deterministically");
     require(first.size()==11U,"generation output length mismatch");
+    for (const std::string alphabet : {"abcd", "abcdef"}) {
+        Tokenizer mismatch;
+        mismatch.build(alphabet);
+        require_invalid_argument([&] { generate(loaded, mismatch, "a", 1, 0.0f); },
+                                 "generation requires the vocabulary size stored in the checkpoint");
+    }
+    const auto vocab_path = (dir / "vocab.bin").string();
+    Tokenizer binary;
+    binary.build(std::string("\0abc", 4));
+    binary.save(vocab_path);
+    require(tok.load(vocab_path) && tok.i2c == binary.i2c && tok.c2i == binary.c2i,
+            "loading a byte vocabulary must replace the old mapping and preserve NUL");
+    { std::ofstream out(vocab_path); out << "aabc"; }
+    require(!tok.load(vocab_path) && tok.c2i == binary.c2i && tok.i2c == binary.i2c,
+            "a duplicate vocabulary entry must fail without replacing the loaded tokenizer");
     std::filesystem::remove_all(dir);
     std::cout<<"save/load greedy replay is deterministic\n";
 }
