@@ -553,18 +553,26 @@ static void mlp_bwd(
 // ─────────────────────────────────────────────────────────────────────────────
 // 13.  Full forward pass
 // ─────────────────────────────────────────────────────────────────────────────
+static void validate_token_window(const std::vector<int>& tokens, const Config& cfg,
+                                  bool include_target) {
+    const std::size_t required = static_cast<std::size_t>(cfg.block_size) + (include_target ? 1U : 0U);
+    if (tokens.size() < required)
+        throw std::invalid_argument("token window is too short for the model context and requested targets");
+    for (std::size_t i = 0; i < required; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= cfg.vocab_size)
+            throw std::invalid_argument("token ID is outside the model vocabulary");
+    }
+}
+
 static float forward(
-    const Config& cfg,
     const ModelWeights& W,
     const std::vector<int>& tokens, // [T] integer token ids
     ForwardCache& cache,
     bool compute_loss = true)
 {
+    const Config& cfg = W.cfg;
     int T = cfg.block_size, E = cfg.n_embd, V = cfg.vocab_size;
-    if (tokens.size() < static_cast<std::size_t>(T) ||
-        (compute_loss && tokens.size() < static_cast<std::size_t>(T + 1))) {
-        throw std::invalid_argument("forward: expected T context tokens and T+1 tokens when computing loss");
-    }
+    validate_token_window(tokens, cfg, compute_loss);
 
     // ── Embed: wte + wpe ──────────────────────────────────────────────────────
     cache.embed.resize(T*E);
@@ -637,15 +645,13 @@ static float forward(
 // gradient of cross-entropy + softmax combined:
 //   d(loss)/d(logits[t,v]) = probs[t,v] - 1{v == target[t]}
 static void backward(
-    const Config& cfg,
     ModelWeights& W,
     const std::vector<int>& tokens,
     const ForwardCache& cache)
 {
+    const Config& cfg = W.cfg;
     int T = cfg.block_size, E = cfg.n_embd, V = cfg.vocab_size;
-    if (tokens.size() < static_cast<std::size_t>(T + 1)) {
-        throw std::invalid_argument("backward: expected T+1 tokens including the final next-token target");
-    }
+    validate_token_window(tokens, cfg, true);
 
     // ── Grad of loss w.r.t. logits (softmax + cross-entropy combined) ─────────
     // Backward flows from LOSS → Softmax → Logits (lm_head)
@@ -823,8 +829,14 @@ struct Tokenizer {
     bool load(const std::string& path) {
         std::ifstream f(path);
         if (!f) return false;
-        std::string s; std::getline(f, s, '\0');
-        for (int i = 0; i < (int)s.size(); i++) { c2i[s[i]] = i; i2c.push_back(s[i]); }
+        Tokenizer loaded;
+        char symbol;
+        while (f.get(symbol)) {
+            if (!loaded.c2i.emplace(symbol, loaded.vocab_size()).second) return false;
+            loaded.i2c.push_back(symbol);
+        }
+        if (!f.eof() || f.bad() || loaded.i2c.empty()) return false;
+        *this = std::move(loaded);
         return true;
     }
 };
@@ -986,14 +998,16 @@ static bool load_weights(ModelWeights& W, const std::string& path) {
 // 18.  Text generation  (greedy or temperature-based sampling)
 // ─────────────────────────────────────────────────────────────────────────────
 static std::string generate(
-    const Config& cfg,
     const ModelWeights& W,
     const Tokenizer& tok,
     const std::string& prompt,
     int max_new_tokens = 200,
     float temperature  = 1.0f)
 {
+    const Config& cfg = W.cfg;
     int T = cfg.block_size, V = cfg.vocab_size;
+    if (tok.vocab_size() != V)
+        throw std::invalid_argument("gen: tokenizer vocabulary size does not match the model");
 
     // Seed context with prompt (right-aligned; truncate keeping suffix if longer than T).
     // This ensures ctx[T-1] always contains the last relevant token (last prompt token
@@ -1011,7 +1025,7 @@ static std::string generate(
     ForwardCache cache;
 
     for (int step = 0; step < max_new_tokens; step++) {
-        forward(cfg, W, ctx, cache, false);
+        forward(W, ctx, cache, false);
 
         // Last token's logits → sample
         // With right-aligned prompting, ctx[T-1] always contains the last relevant token:
@@ -1087,8 +1101,8 @@ static bool train(
         std::uniform_int_distribution<int> pos_dist(0, static_cast<int>(data.size()) - T - 2);
         int start_pos = pos_dist(data_rng);
         std::vector<int> seq(data.begin() + start_pos, data.begin() + start_pos + T + 1);
-        float loss = forward(cfg, W, seq, cache, true);
-        backward(cfg, W, seq, cache);
+        float loss = forward(W, seq, cache, true);
+        backward(W, seq, cache);
         opt.update_all(W);
         if ((iter + 1) % eval_every == 0) {
             std::printf("[iter %5d] loss = %.4f\n", iter + 1, loss);
@@ -1137,8 +1151,8 @@ static int run_cli(int argc, char* argv[]) {
         Tokenizer tok;
         if (!tok.load(vocab_path)) { std::fprintf(stderr, "Cannot load %s\n", vocab_path.c_str()); return 1; }
 
-        std::string out = generate(W.cfg, W, tok, seed, max_new, temperature);
-        std::printf("%s\n", out.c_str());
+        std::string out = generate(W, tok, seed, max_new, temperature);
+        std::cout << out << '\n';
 
     } else {
         std::fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
