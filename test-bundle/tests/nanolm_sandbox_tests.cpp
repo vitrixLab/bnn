@@ -135,6 +135,27 @@ static void test_cli_training_and_save_failures() {
     std::filesystem::remove_all(dir);
     std::cout<<"CLI propagates checkpoint save failure with non-zero exit\n";
 }
+static void check_cli_nul_output(const std::filesystem::path& dir) {
+    Config cfg;
+    cfg.vocab_size = 1;
+    ModelWeights model;
+    model.init(cfg);
+    std::string model_path = (dir / "nul-model.bin").string();
+    std::string vocab_path = (dir / "nul-vocab.bin").string();
+    require(save_weights(model, model_path), "save single-token model");
+    Tokenizer tok;
+    tok.build(std::string(1, '\0'));
+    tok.save(vocab_path);
+
+    char program[] = "nanolm", mode[] = "gen", seed[] = "p", temperature[] = "0", count[] = "3";
+    char* argv[] = {program, mode, model_path.data(), vocab_path.data(), seed, temperature, count};
+    std::ostringstream output;
+    auto* previous = std::cout.rdbuf(output.rdbuf());
+    const int result = nanolm_application_main(7, argv);
+    std::cout.rdbuf(previous);
+    require(result == 0, "generate three tokens with a NUL-only vocabulary");
+    require(output.str() == std::string("p\0\0\0\n", 5), "CLI must emit every generated NUL byte");
+}
 static void test_isolated_deterministic_replay() {
     const auto dir=test_dir("deterministic-replay");
     Config cfg;cfg.vocab_size=5;cfg.block_size=4;cfg.n_embd=4;cfg.n_head=2;cfg.n_layer=1;
@@ -160,6 +181,7 @@ static void test_isolated_deterministic_replay() {
     { std::ofstream out(vocab_path); out << "aabc"; }
     require(!tok.load(vocab_path) && tok.c2i == binary.c2i && tok.i2c == binary.i2c,
             "a duplicate vocabulary entry must fail without replacing the loaded tokenizer");
+    check_cli_nul_output(dir);
     std::filesystem::remove_all(dir);
     std::cout<<"save/load greedy replay is deterministic\n";
 }

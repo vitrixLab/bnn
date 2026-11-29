@@ -1152,7 +1152,7 @@ static int run_cli(int argc, char* argv[]) {
         if (!tok.load(vocab_path)) { std::fprintf(stderr, "Cannot load %s\n", vocab_path.c_str()); return 1; }
 
         std::string out = generate(W, tok, seed, max_new, temperature);
-        std::printf("%s\n", out.c_str());
+        std::cout << out << '\n';
 
     } else {
         std::fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
